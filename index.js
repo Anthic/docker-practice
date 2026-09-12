@@ -19,6 +19,96 @@ const pgPool = new Pool({
   port: 5432
 });
 
+
+//rate limiter
+
+// const RATE_LIMIT_WINDOW_MS = 10000
+// const RATE_LIMIT_MAX_REQUESTS = 5
+
+// async function rateLimiting(req, res, next) {
+//     const identifier = req.ip
+//     const key = `ratelimit:${identifier}`
+//     const now = Date.now()
+//     const windowStart = now - RATE_LIMIT_WINDOW_MS
+
+//     try {
+//         await redisClient.zRemRangeByScore(key, 0, windowStart)
+
+//         const requestCount = await redisClient.zCard(key)
+
+//         if (requestCount >= RATE_LIMIT_MAX_REQUESTS) {
+//             return res.status(429).json({
+//             error: 'Too many requests. Please slow down.',
+//             retryAfterMs: RATE_LIMIT_WINDOW_MS               
+//             })
+//         }
+//         await redisClient.zAdd(key, {
+//             score: now, 
+//             value: `${now}-${Math.random()}`
+//         })
+
+//         await redisClient.expire(key, Math.ceil(RATE_LIMIT_WINDOW_MS / 1000))
+//         next()
+//     } catch (error) {
+//         console.log('Rate Limiter Error: ', error)
+//         next()
+//     }
+// }
+
+
+// Rate limiting factory 
+
+function createRateLimiter({windowMs, maxRequests, routeName}) {
+    return async function rateLimiter(req, res, next) {
+        const identifier = req.ip
+        const key = `ratelimit:${routeName}:${identifier}`
+        const now = Date.now()
+        const windowStart = now - windowMs
+        try {
+            await redisClient.zRemRangeByScore(key, 0, windowStart);
+            const requestCount = await redisClient.zCard(key);
+        
+            if (requestCount >= maxRequests) {
+                return res.status(429).json({
+                error: `Too many requests to ${routeName}. Please slow down.`,
+                limit: maxRequests,
+                windowMs
+                });
+            }
+        
+            await redisClient.zAdd(key, {
+                score: now,
+                value: `${now}-${Math.random()}`
+            });
+            await redisClient.expire(key, Math.ceil(windowMs / 1000));
+        
+            next();            
+        } catch (error) {
+            console.error(`Rate limiter error on ${routeName}:`, error);
+          next();
+        }
+    }
+}
+
+const counterLimiter = createRateLimiter({
+    windowMs : 10000,
+  maxRequests : 10,
+    routeName : 'counter'
+})
+
+const visitsWriteLimiter = createRateLimiter({
+  windowMs: 10000,
+  maxRequests: 3,
+  routeName: 'visits-write'
+});
+ 
+const visitsReadLimiter = createRateLimiter({
+  windowMs: 10000,
+  maxRequests: 8,
+  routeName: 'visits-read'
+});
+
+
 async function start() {
   await redisClient.connect();
   console.log('Connected to Redis');
@@ -34,18 +124,20 @@ async function start() {
   app.get('/health', (req, res) => {
     res.json({ status: 'ok' });
   });
+   
 
-  app.get('/counter', async (req, res) => {
+
+  app.get('/counter',counterLimiter, async (req, res) => {
     const count = await redisClient.incr('hit_counter');
     res.json({ count });
   });
 
-  app.post('/visits', async (req, res) => {
+  app.post('/visits', visitsWriteLimiter, async (req, res) => {
     await pgPool.query('INSERT INTO visits DEFAULT VALUES');
     res.json({ message: 'Visit recorded' });
   });
 
-  app.get('/visits', async (req, res) => {
+  app.get('/visits',visitsReadLimiter, async (req, res) => {
     const result = await pgPool.query('SELECT COUNT(*) FROM visits');
     res.json({ count: parseInt(result.rows[0].count) });
   });

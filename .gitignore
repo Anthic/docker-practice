@@ -1,5 +1,4 @@
 node_modules/
-.env
-.env.*
 npm-debug.log*
 .DS_Store
+config.bat
